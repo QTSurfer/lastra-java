@@ -7,6 +7,7 @@ import com.wualabs.qtsurfer.lastra.codec.PongoCodec;
 import com.wualabs.qtsurfer.lastra.codec.RawCodec;
 import com.wualabs.qtsurfer.lastra.codec.VarlenCodec;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -14,6 +15,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.CRC32;
@@ -29,13 +31,15 @@ import java.util.zip.CRC32;
  *     w.addEventColumn("ts", DataType.LONG, Codec.DELTA_VARINT);
  *     w.addEventColumn("type", DataType.BINARY, Codec.VARLEN);
  *
- *     w.beginSeries(rowCount);
- *     // write series data...
- *
- *     w.beginEvents(eventCount);
- *     // write event data...
+ *     w.writeSeries(rowCount, tsArray, closeArray);
+ *     w.writeEvents(eventCount, eventTsArray, eventTypeArray);
  * }
  * </pre>
+ *
+ * <p>The file is written when the writer is closed. Everything the caller can get wrong is checked
+ * when it is handed over (column names and metadata, codec/type pairs, array shapes) and reported
+ * as an {@link IllegalArgumentException}, so that a bad call never produces a file that the
+ * readers cannot open.
  */
 public class LastraWriter implements Closeable {
 
@@ -43,9 +47,7 @@ public class LastraWriter implements Closeable {
     private final List<ColumnDescriptor> seriesColumns = new ArrayList<>();
     private final List<ColumnDescriptor> eventColumns = new ArrayList<>();
 
-    // Events still buffer their raw column data (close() reads from these for events output).
-    // Series went to row-group-only retention in 0.8.3 — see writeSeries() for the removed
-    // dead block.
+    // Events keep their raw column data until close(). A new writeEvents() call replaces them.
     private final List<long[]> eventLongBuffers = new ArrayList<>();
     private final List<double[]> eventDoubleBuffers = new ArrayList<>();
     private final List<byte[][]> eventBinaryBuffers = new ArrayList<>();
@@ -60,6 +62,9 @@ public class LastraWriter implements Closeable {
 
     /** Default row group size in rows. */
     public static final int DEFAULT_ROW_GROUP_SIZE = 4096;
+
+    private static final int HEADER_SIZE = 22;
+    private static final int TRAILER_SIZE = 8;
 
     private static final class RowGroupData {
         final int rowCount;
@@ -81,8 +86,19 @@ public class LastraWriter implements Closeable {
         return addSeriesColumn(name, dataType, codec, null);
     }
 
+    /**
+     * Declares a series column.
+     *
+     * @param metadata optional tags; keys and values must stay inside the subset the readers parse
+     *     alike (see FORMAT.md, "Metadata"); the map is written in its iteration order, so pass a
+     *     {@link java.util.LinkedHashMap} or a sorted map when the bytes must be reproducible
+     * @throws IllegalArgumentException if the name is longer than 255 UTF-8 bytes, the codec is not
+     *     valid for the type, or the metadata is outside the allowed subset
+     */
     public LastraWriter addSeriesColumn(String name, Lastra.DataType dataType, Lastra.Codec codec,
                                       Map<String, String> metadata) {
+        requireOpen();
+        checkColumn(name, dataType, codec, metadata);
         seriesColumns.add(new ColumnDescriptor(name, dataType, codec, metadata));
         return this;
     }
@@ -91,8 +107,15 @@ public class LastraWriter implements Closeable {
         return addEventColumn(name, dataType, codec, null);
     }
 
+    /** Declares an event column. Same rules as {@link #addSeriesColumn}. */
     public LastraWriter addEventColumn(String name, Lastra.DataType dataType, Lastra.Codec codec,
                                      Map<String, String> metadata) {
+        requireOpen();
+        checkColumn(name, dataType, codec, metadata);
+        if (eventColumns.size() >= Lastra.MAX_EVENT_COLUMNS) {
+            throw new IllegalArgumentException(
+                    "A file holds at most " + Lastra.MAX_EVENT_COLUMNS + " event columns");
+        }
         eventColumns.add(new ColumnDescriptor(name, dataType, codec, metadata));
         return this;
     }
@@ -100,78 +123,89 @@ public class LastraWriter implements Closeable {
     /**
      * Sets the row group size. Data passed to {@link #writeSeries} is automatically partitioned
      * into row groups of this size. Default: {@value #DEFAULT_ROW_GROUP_SIZE}.
+     *
+     * @throws IllegalArgumentException if {@code size} is not positive
      */
     public LastraWriter setRowGroupSize(int size) {
+        if (size <= 0) {
+            throw new IllegalArgumentException("Row group size must be positive, got " + size);
+        }
         this.rowGroupSize = size;
         return this;
     }
 
     /**
-     * Set series data from arrays, auto-partitioned into row groups.
+     * Appends series data from arrays, auto-partitioned into row groups. Every call adds rows to
+     * the same series.
      *
-     * <p>The first LONG column is assumed to be the timestamp for row group statistics.
-     * Each array corresponds to a series column in order. Use {@code long[]} for LONG,
-     * {@code double[]} for DOUBLE, {@code byte[][]} for BINARY.
+     * <p>Each array corresponds to a series column in order: {@code long[]} for LONG,
+     * {@code double[]} for DOUBLE, {@code byte[][]} for BINARY, each holding at least
+     * {@code rowCount} values. The first LONG column is the timestamp column: the minimum and the
+     * maximum of its values in each row group are stored as the group's statistics (the data need
+     * not be sorted). Without a LONG column the statistics are written as unknown
+     * ({@code Long.MIN_VALUE}, {@code Long.MAX_VALUE}).
+     *
+     * @throws IllegalArgumentException if the arrays do not match the declared columns
      */
     public LastraWriter writeSeries(int rowCount, Object... columnData) {
-        // Accumulate across calls — each invocation appends rows to the same series rather
-        // than replacing it. The footer's series row count must reflect the total written.
+        requireOpen();
+        if (rowCount < 0) {
+            throw new IllegalArgumentException("rowCount must not be negative, got " + rowCount);
+        }
+        checkColumnData("series", seriesColumns, rowCount, columnData);
+        if ((long) seriesRowCount + rowCount > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "A series holds at most " + Integer.MAX_VALUE + " rows");
+        }
         this.seriesRowCount += rowCount;
 
-        // Partition into row groups
-        for (int start = 0; start < rowCount; start += rowGroupSize) {
-            int end = Math.min(start + rowGroupSize, rowCount);
-            int rgRows = end - start;
+        int tsColumn = firstLongColumn(seriesColumns);
 
-            // Slice arrays for this row group
-            Object[] slice = new Object[columnData.length];
-            long tsMin = Long.MAX_VALUE, tsMax = Long.MIN_VALUE;
+        for (long start = 0; start < rowCount; start += rowGroupSize) {
+            int from = (int) start;
+            int rgRows = (int) Math.min((long) rowGroupSize, (long) rowCount - start);
 
+            long tsMin = Long.MIN_VALUE;
+            long tsMax = Long.MAX_VALUE;
+            if (tsColumn >= 0) {
+                long[] ts = (long[]) columnData[tsColumn];
+                tsMin = ts[from];
+                tsMax = ts[from];
+                for (int i = from + 1; i < from + rgRows; i++) {
+                    if (ts[i] < tsMin) tsMin = ts[i];
+                    if (ts[i] > tsMax) tsMax = ts[i];
+                }
+            }
+
+            Object[] slice = new Object[seriesColumns.size()];
             for (int i = 0; i < seriesColumns.size(); i++) {
-                ColumnDescriptor col = seriesColumns.get(i);
-                switch (col.dataType()) {
+                switch (seriesColumns.get(i).dataType()) {
                     case LONG: {
-                        long[] src = (long[]) columnData[i];
                         long[] dst = new long[rgRows];
-                        System.arraycopy(src, start, dst, 0, rgRows);
+                        System.arraycopy((long[]) columnData[i], from, dst, 0, rgRows);
                         slice[i] = dst;
-                        // First LONG column = timestamp for stats
-                        if (tsMin == Long.MAX_VALUE) {
-                            tsMin = dst[0];
-                            tsMax = dst[rgRows - 1];
-                        }
                         break;
                     }
                     case DOUBLE: {
-                        double[] src = (double[]) columnData[i];
                         double[] dst = new double[rgRows];
-                        System.arraycopy(src, start, dst, 0, rgRows);
+                        System.arraycopy((double[]) columnData[i], from, dst, 0, rgRows);
                         slice[i] = dst;
                         break;
                     }
                     case BINARY: {
-                        byte[][] src = (byte[][]) columnData[i];
                         byte[][] dst = new byte[rgRows][];
-                        System.arraycopy(src, start, dst, 0, rgRows);
+                        System.arraycopy((byte[][]) columnData[i], from, dst, 0, rgRows);
                         slice[i] = dst;
                         break;
                     }
                 }
             }
 
-            // Compress and buffer this row group
             List<byte[]> compressed = compressRowGroup(slice, rgRows);
             List<Integer> crcs = new ArrayList<>();
             for (byte[] col : compressed) crcs.add(crc32(col));
             rowGroups.add(new RowGroupData(rgRows, tsMin, tsMax, compressed, crcs));
         }
-
-        // 0.8.3 (#93b streaming): the series{Long,Double,Binary}Buffers retention block
-        // that lived here was dead — close() never reads from them for series output (it
-        // serialises from `rowGroups`). The block held one Object reference per writeSeries()
-        // call × N columns, which for streaming callers (lastra-convert >= 0.14 with one
-        // writeSeries per parquet row-group) doubled heap residency for nothing. Removed.
-        // Events path still uses event*Buffers and is untouched.
         return this;
     }
 
@@ -194,10 +228,38 @@ public class LastraWriter implements Closeable {
         return result;
     }
 
+    /** The row group of a series that has columns but no rows: every column holds zero values. */
+    private RowGroupData emptyRowGroup() {
+        Object[] slice = new Object[seriesColumns.size()];
+        for (int i = 0; i < seriesColumns.size(); i++) {
+            switch (seriesColumns.get(i).dataType()) {
+                case LONG: slice[i] = new long[0]; break;
+                case DOUBLE: slice[i] = new double[0]; break;
+                case BINARY: slice[i] = new byte[0][]; break;
+            }
+        }
+        List<byte[]> compressed = compressRowGroup(slice, 0);
+        List<Integer> crcs = new ArrayList<>();
+        for (byte[] col : compressed) crcs.add(crc32(col));
+        return new RowGroupData(0, Long.MIN_VALUE, Long.MAX_VALUE, compressed, crcs);
+    }
+
     /**
-     * Set events data from arrays. Same convention as {@link #writeSeries}.
+     * Sets the events, from arrays shaped like the ones of {@link #writeSeries}, each holding at
+     * least {@code rowCount} values. A later call replaces the events of an earlier one. A file
+     * with event columns but no event rows carries no events section.
+     *
+     * @throws IllegalArgumentException if the arrays do not match the declared event columns
      */
     public LastraWriter writeEvents(int rowCount, Object... columnData) {
+        requireOpen();
+        if (rowCount < 0) {
+            throw new IllegalArgumentException("rowCount must not be negative, got " + rowCount);
+        }
+        checkColumnData("event", eventColumns, rowCount, columnData);
+        eventLongBuffers.clear();
+        eventDoubleBuffers.clear();
+        eventBinaryBuffers.clear();
         this.eventsRowCount = rowCount;
         for (int i = 0; i < eventColumns.size(); i++) {
             ColumnDescriptor col = eventColumns.get(i);
@@ -231,11 +293,49 @@ public class LastraWriter implements Closeable {
         if (closed) return;
         closed = true;
 
+        // Event columns without event rows are not a section: no flag, no counts, no descriptors,
+        // no footer entries (FORMAT.md, "Header").
         boolean hasEvents = !eventColumns.isEmpty() && eventsRowCount > 0;
+        int eventCols = hasEvents ? eventColumns.size() : 0;
+
+        // A series with columns but no rows still has one (empty) row group, so that the flat
+        // footer has the entries the readers expect.
+        if (rowGroups.isEmpty() && !seriesColumns.isEmpty()) {
+            rowGroups.add(emptyRowGroup());
+        }
         boolean hasRowGroups = rowGroups.size() > 1;
         int flags = Lastra.FLAG_HAS_FOOTER | Lastra.FLAG_HAS_CHECKSUMS;
         if (hasEvents) flags |= Lastra.FLAG_HAS_EVENTS;
         if (hasRowGroups) flags |= Lastra.FLAG_HAS_ROW_GROUPS;
+
+        ByteArrayOutputStream descriptorBuf = new ByteArrayOutputStream();
+        writeColumnDescriptors(descriptorBuf, seriesColumns);
+        if (hasEvents) {
+            writeColumnDescriptors(descriptorBuf, eventColumns);
+        }
+        byte[] descriptors = descriptorBuf.toByteArray();
+
+        List<byte[]> eventsCompressed = hasEvents
+                ? compressColumns(eventColumns, eventLongBuffers, eventDoubleBuffers,
+                        eventBinaryBuffers, eventsRowCount)
+                : Collections.<byte[]>emptyList();
+
+        // Offsets are 32-bit and the Java reader holds the file in one array: refuse before
+        // writing a single byte rather than leave a truncated file behind.
+        long dataBytes = 0;
+        for (RowGroupData rg : rowGroups) {
+            for (byte[] col : rg.compressedColumns) dataBytes += 4L + col.length;
+        }
+        for (byte[] col : eventsCompressed) dataBytes += 4L + col.length;
+        long footerBytes = hasRowGroups
+                ? 4L + 24L * rowGroups.size() + 4L * rowGroups.size() * seriesColumns.size()
+                        + 8L * eventCols
+                : 8L * (seriesColumns.size() + eventCols);
+        long total = HEADER_SIZE + descriptors.length + dataBytes + footerBytes + TRAILER_SIZE;
+        if (total > Integer.MAX_VALUE) {
+            throw new IOException("A Lastra file cannot be larger than " + Integer.MAX_VALUE
+                    + " bytes; this one would be " + total);
+        }
 
         // 0.8.3 (#93b streaming): write directly to `out` (wrapped) instead of accumulating
         // the whole body in a ByteArrayOutputStream first. The old path OOMed on lastra-convert
@@ -246,21 +346,18 @@ public class LastraWriter implements Closeable {
         CountingOutputStream body = new CountingOutputStream(buffered);
 
         // === HEADER ===
-        ByteBuffer header = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
         header.putInt(Lastra.MAGIC);
         header.putShort((short) Lastra.VERSION);
         header.putShort((short) flags);
         header.putInt(seriesRowCount);
         header.putInt(seriesColumns.size());
-        header.putInt(eventsRowCount);
-        header.putShort((short) eventColumns.size());
+        header.putInt(hasEvents ? eventsRowCount : 0);
+        header.putShort((short) eventCols);
         body.write(header.array());
 
         // === COLUMN DESCRIPTORS ===
-        writeColumnDescriptors(body, seriesColumns);
-        if (hasEvents) {
-            writeColumnDescriptors(body, eventColumns);
-        }
+        body.write(descriptors);
 
         long dataStart = body.position;
 
@@ -289,21 +386,17 @@ public class LastraWriter implements Closeable {
         // === EVENTS DATA ===
         List<Integer> eventOffsets = new ArrayList<>();
         List<Integer> eventCrcs = new ArrayList<>();
-        if (hasEvents) {
-            List<byte[]> eventsCompressed = compressColumns(eventColumns,
-                    eventLongBuffers, eventDoubleBuffers, eventBinaryBuffers, eventsRowCount);
-            for (byte[] colData : eventsCompressed) {
-                eventOffsets.add((int) (body.position - dataStart));
-                writeIntLE(body, colData.length);
-                body.write(colData);
-                eventCrcs.add(crc32(colData));
-            }
+        for (byte[] colData : eventsCompressed) {
+            eventOffsets.add((int) (body.position - dataStart));
+            writeIntLE(body, colData.length);
+            body.write(colData);
+            eventCrcs.add(crc32(colData));
         }
 
         // === FOOTER ===
         long footerStart = body.position;
         if (hasRowGroups) {
-            // Row group metadata
+            // [rgCount][per RG: offset, rows, tsMin, tsMax][RG CRCs][event offsets][event CRCs]
             writeIntLE(body, rowGroups.size());
             for (int i = 0; i < rowGroups.size(); i++) {
                 RowGroupData rg = rowGroups.get(i);
@@ -316,6 +409,10 @@ public class LastraWriter implements Closeable {
             for (RowGroupData rg : rowGroups) {
                 for (int crc : rg.crcs) writeIntLE(body, crc);
             }
+            // Event entries. Writers of 0.8.1 to 0.8.6 left these out when a file had both events
+            // and several row groups; the readers expect them.
+            for (int offset : eventOffsets) writeIntLE(body, offset);
+            for (int crc : eventCrcs) writeIntLE(body, crc);
         } else if (!rowGroups.isEmpty()) {
             // Single RG: write flat column offsets + CRCs (backward compat)
             // Format: [series offsets][event offsets][series CRCs][event CRCs]
@@ -329,7 +426,7 @@ public class LastraWriter implements Closeable {
             for (int crc : rg.crcs) writeIntLE(body, crc);
             for (int crc : eventCrcs) writeIntLE(body, crc);
         } else {
-            // No data at all — just event offsets+CRCs if any
+            // No series columns at all — just event offsets+CRCs if any
             for (int offset : eventOffsets) writeIntLE(body, offset);
             for (int crc : eventCrcs) writeIntLE(body, crc);
         }
@@ -344,6 +441,84 @@ public class LastraWriter implements Closeable {
         out.flush();
     }
 
+    private void requireOpen() {
+        if (closed) {
+            throw new IllegalStateException("The writer is already closed");
+        }
+    }
+
+    private static void checkColumn(String name, Lastra.DataType dataType, Lastra.Codec codec,
+                                    Map<String, String> metadata) {
+        if (name == null) {
+            throw new IllegalArgumentException("A column name must not be null");
+        }
+        int nameBytes = name.getBytes(StandardCharsets.UTF_8).length;
+        if (nameBytes > Lastra.MAX_NAME_BYTES) {
+            throw new IllegalArgumentException(
+                    "Column name of " + nameBytes + " UTF-8 bytes is longer than the "
+                            + Lastra.MAX_NAME_BYTES + " the descriptor can hold");
+        }
+        if (dataType == null || codec == null) {
+            throw new IllegalArgumentException(
+                    "Column '" + name + "' needs a data type and a codec");
+        }
+        if (!Lastra.isValidCodec(dataType, codec)) {
+            throw new IllegalArgumentException(
+                    "Codec " + codec + " is not valid for " + dataType + " column '" + name + "'");
+        }
+        if (metadata != null && !metadata.isEmpty()) {
+            MetadataCodec.encode(name, metadata); // validates
+        }
+    }
+
+    private static void checkColumnData(String section, List<ColumnDescriptor> columns,
+                                        int rowCount, Object[] columnData) {
+        if (columnData == null || columnData.length != columns.size()) {
+            throw new IllegalArgumentException(
+                    "Got " + (columnData == null ? 0 : columnData.length) + " " + section
+                            + " arrays but " + columns.size() + " " + section
+                            + " columns are declared");
+        }
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnDescriptor col = columns.get(i);
+            Object data = columnData[i];
+            int length;
+            String expected;
+            switch (col.dataType()) {
+                case LONG:
+                    expected = "long[]";
+                    length = data instanceof long[] ? ((long[]) data).length : -1;
+                    break;
+                case DOUBLE:
+                    expected = "double[]";
+                    length = data instanceof double[] ? ((double[]) data).length : -1;
+                    break;
+                default:
+                    expected = "byte[][]";
+                    length = data instanceof byte[][] ? ((byte[][]) data).length : -1;
+                    break;
+            }
+            if (length < 0) {
+                throw new IllegalArgumentException(
+                        "The " + section + " column '" + col.name() + "' is " + col.dataType()
+                                + " and needs a " + expected + ", got "
+                                + (data == null ? "null" : data.getClass().getSimpleName()));
+            }
+            if (length < rowCount) {
+                throw new IllegalArgumentException(
+                        "The " + section + " column '" + col.name() + "' has " + length
+                                + " values but " + rowCount + " rows were declared");
+            }
+        }
+    }
+
+    private static int firstLongColumn(List<ColumnDescriptor> columns) {
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).dataType() == Lastra.DataType.LONG) return i;
+        }
+        return -1;
+    }
+
     private void writeColumnDescriptors(OutputStream out, List<ColumnDescriptor> columns)
             throws IOException {
         for (ColumnDescriptor col : columns) {
@@ -356,7 +531,7 @@ public class LastraWriter implements Closeable {
             out.write(nameBytes.length);
             out.write(nameBytes);
             if (col.hasMetadata()) {
-                byte[] metaBytes = mapToJson(col.metadata()).getBytes(StandardCharsets.UTF_8);
+                byte[] metaBytes = MetadataCodec.encode(col.name(), col.metadata());
                 writeShortLE(out, metaBytes.length);
                 out.write(metaBytes);
             }
@@ -443,16 +618,5 @@ public class LastraWriter implements Closeable {
         @Override public void write(byte[] b, int off, int len) throws IOException {
             out.write(b, off, len); position += len;
         }
-    }
-
-    private static String mapToJson(Map<String, String> map) {
-        StringBuilder sb = new StringBuilder("{");
-        boolean first = true;
-        for (Map.Entry<String, String> e : map.entrySet()) {
-            if (!first) sb.append(",");
-            sb.append("\"").append(e.getKey()).append("\":\"").append(e.getValue()).append("\"");
-            first = false;
-        }
-        return sb.append("}").toString();
     }
 }

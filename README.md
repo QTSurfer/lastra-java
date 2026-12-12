@@ -30,14 +30,17 @@ Combines [ALP](https://github.com/QTSurfer/alp-java), Gorilla, and Pongo compres
 
 ## File Format
 
+The byte-level specification is [FORMAT.md](https://github.com/QTSurfer/lastra-py/blob/main/FORMAT.md)
+(kept next to the Python implementation); this is the outline.
+
 ```
 HEADER (22 bytes, LE):
   "LAST" magic | version (1) | flags | seriesRowCount | seriesColCount
-  eventsRowCount | eventsColCount
+  eventsRowCount | eventsColCount          (the two events counts are 0 without FLAG_HAS_EVENTS)
 
 COLUMN DESCRIPTORS (series, then events):
-  codec | dataType | flags | name
-  optional: metadata (JSON, gzip-compressed)
+  codec | dataType | colFlags | nameLen | name
+  optional (colFlags bit 1): metaLen (u16) | metadata (plain JSON object of strings)
 
 SERIES DATA:
   Without row groups: per column: [4 bytes length] [compressed data]
@@ -45,39 +48,52 @@ SERIES DATA:
 
 EVENTS DATA:        per column: [4 bytes length] [compressed data]
 
-FOOTER:
-  Without row groups: [column offsets] + [column CRC32s] + "LAS!" magic
-  With row groups:    [rgCount] + [per-RG stats] + [per-RG CRC32s]
-                      + [event offsets] + [event CRC32s] + "LAS!" magic
+FOOTER (32-bit offsets, little endian):
+  Without row groups: [series offsets] [event offsets] [series CRC32s] [event CRC32s]
+  With row groups:    [rgCount] [per RG: offset, rows, tsMin, tsMax (24 bytes)]
+                      [per-RG CRC32s] [event offsets] [event CRC32s]
+TRAILER:              "LAS!" magic + footerSize (u32)
 ```
 
 ### Events section
 
-All event columns share a single `eventsRowCount`. When columns have
-different logical lengths, use the highest count and pad shorter columns
-with zero/empty values. Use a `type` column (VARLEN) to identify event
-categories and filter on read.
+All event columns share a single `eventsRowCount`, and each array handed to `writeEvents` must hold at
+least that many values; the caller pads shorter columns with zero/empty values. Use a `type` column
+(VARLEN) to identify event categories and filter on read. A second `writeEvents` call replaces the
+events of the first. A file whose event columns carry no rows has no events section.
 
 ### Header flags
 
 | Flag | Bit | Description |
 |------|-----|-------------|
 | `FLAG_HAS_EVENTS` | 0 | File contains an events section |
-| `FLAG_HAS_FOOTER` | 1 | Footer with column offsets is present |
+| `FLAG_HAS_FOOTER` | 1 | Footer with column offsets is present (every writer sets it; the reader requires it) |
 | `FLAG_HAS_CHECKSUMS` | 2 | Per-column CRC32 checksums in footer |
-| `FLAG_HAS_ROW_GROUPS` | 3 | Multiple row groups with per-group statistics |
+| `FLAG_HAS_ROW_GROUPS` | 3 | More than one row group, with per-group statistics |
+
+Bits 4 to 15 are reserved: readers ignore them.
 
 ### Row groups
 
 When `FLAG_HAS_ROW_GROUPS` is set, series data is partitioned into row groups. Each row group contains all series columns for a subset of rows, with codecs reset per group (enabling independent decoding).
 
-The footer stores per-RG metadata: byte offset, row count, tsMin, tsMax. Readers can skip row groups whose timestamp range doesn't overlap the query window — enabling efficient HTTP range requests against remote files.
+The footer stores per-RG metadata: byte offset, row count, tsMin, tsMax. `tsMin` and `tsMax` are the real minimum and maximum of the first LONG column in the group (the data need not be sorted); without a LONG column they are `Long.MIN_VALUE` and `Long.MAX_VALUE`, meaning "unknown". Readers can skip row groups whose timestamp range doesn't overlap the query window — enabling efficient HTTP range requests against remote files.
 
-Row group size is configurable via `setRowGroupSize()` (default: 4096 rows). Files with fewer rows than the group size are written as a single implicit row group without the flag.
+Row group size is configurable via `setRowGroupSize()` (default: 4096 rows, must be at least 1). Files with a single row group (including a series with no rows) are written without the flag, in the flat layout.
 
 ### Integrity: per-column CRC32
 
 When `FLAG_HAS_CHECKSUMS` is set, the footer contains one CRC32 (IEEE 802.3) per column per row group, computed over the compressed data bytes. The reader verifies each column on access — a corrupted column throws an exception identifying which column failed, while intact columns remain readable.
+
+### Errors and limits
+
+A malformed file raises `IllegalArgumentException`; a checksum mismatch raises `IllegalStateException`. The header decides how much memory a read allocates, so a file that comes from outside should be opened with a row limit:
+
+```java
+LastraReader r = LastraReader.from(bytes, 10_000_000);   // refuses a file that declares more rows
+```
+
+The writer checks what it is given when it is given: a column name of more than 255 UTF-8 bytes, a codec that does not fit the type, metadata outside the subset the readers share (no `"`, `,` or `\` in keys or values, no `:` in keys, no control characters, at most 65,535 bytes in all), a row group size below 1 or arrays that do not match the declared columns raise `IllegalArgumentException` instead of producing a file the readers cannot open.
 
 ## Codecs
 

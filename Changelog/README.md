@@ -21,3 +21,4 @@ Each logical change is recorded in a Markdown file inside the directory for its 
 
 - [2026-04](2026-04/) — 1 entry
 - [2026-05](2026-05/) — 3 entries
+- [2026-12](2026-12/) — 1 entry

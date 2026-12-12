@@ -22,7 +22,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES_FILE=$(ls Changelog/*v${GITHUB_REF_NAME}*.md 2>/dev/null | head -1)
+          NOTES_FILE=$(find Changelog -name "*v${GITHUB_REF_NAME}_*.md" | sort | head -1)
           if [ -n "$NOTES_FILE" ]; then
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE"
           else
