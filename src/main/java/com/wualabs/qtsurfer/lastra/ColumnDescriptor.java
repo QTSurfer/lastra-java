@@ -1,6 +1,7 @@
 package com.wualabs.qtsurfer.lastra;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -22,7 +23,10 @@ public final class ColumnDescriptor {
         this.name = name;
         this.dataType = dataType;
         this.codec = codec;
-        this.metadata = metadata == null ? Collections.emptyMap() : metadata;
+        // A copy, in the caller's iteration order: what was validated is what gets written.
+        this.metadata = metadata == null || metadata.isEmpty()
+                ? Collections.emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
     }
 
     public String name() { return name; }

@@ -12,9 +12,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -60,7 +60,13 @@ public class LastraReader {
     private final List<int[]> rgColLen;  // per-RG: length of each column's compressed data
     private final List<int[]> rgColCrcs; // per-RG: CRC per column
 
-    private LastraReader(byte[] data) {
+    private static final int HEADER_SIZE = 22;
+
+    private LastraReader(byte[] data, int maxRows) {
+        if (data.length < HEADER_SIZE) {
+            throw corrupt("the file is " + data.length + " bytes, shorter than the "
+                    + HEADER_SIZE + "-byte header");
+        }
         this.buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
 
         // Header
@@ -76,12 +82,33 @@ public class LastraReader {
         this.flags = buf.getShort() & 0xFFFF;
         this.seriesRowCount = buf.getInt();
         int seriesColCount = buf.getInt();
-        this.eventsRowCount = buf.getInt();
+        int declaredEventsRows = buf.getInt();
         int eventColCount = buf.getShort() & 0xFFFF;
+
+        // The event counts only mean something when the events flag is set (FORMAT.md, "Header").
+        boolean hasEvents = (flags & Lastra.FLAG_HAS_EVENTS) != 0;
+        this.eventsRowCount = hasEvents ? declaredEventsRows : 0;
+        if ((flags & Lastra.FLAG_HAS_FOOTER) == 0) {
+            throw corrupt("the footer flag is not set; no writer produces such a file and the "
+                    + "column offsets cannot be found without a footer");
+        }
+        if (seriesRowCount < 0 || eventsRowCount < 0) {
+            throw corrupt("a row count above " + Integer.MAX_VALUE
+                    + " is not supported by this reader");
+        }
+        if (seriesRowCount > maxRows || eventsRowCount > maxRows) {
+            throw new IllegalArgumentException(
+                    "The file declares " + Math.max(seriesRowCount, eventsRowCount)
+                            + " rows, above the limit of " + maxRows);
+        }
+        long descriptorRoom = (data.length - HEADER_SIZE) / 4L; // a descriptor is at least 4 bytes
+        if (seriesColCount < 0 || seriesColCount > descriptorRoom
+                || (hasEvents && eventColCount > descriptorRoom)) {
+            throw corrupt("it declares more columns than the file can hold");
+        }
 
         // Column descriptors
         this.seriesColumns = readColumnDescriptors(seriesColCount);
-        boolean hasEvents = (flags & Lastra.FLAG_HAS_EVENTS) != 0;
         this.eventColumns = hasEvents ? readColumnDescriptors(eventColCount) : Collections.emptyList();
 
         // Data section starts here
@@ -97,172 +124,233 @@ public class LastraReader {
         this.rgColLen = new ArrayList<>();
         this.rgColCrcs = new ArrayList<>();
 
-        // Trailer detection. Two layouts coexist in the wild:
-        //   * pre-size-hint (lastra-java tag 0.8.0 and lastra-convert ≤ 0.12.0):
-        //     last 4 bytes are FOOTER_MAGIC and that's it
-        //   * with size hint (current writer): last 8 bytes are
-        //     [FOOTER_MAGIC][footerSize LE], so HTTP-Range clients can grab
-        //     the footer in a second request.
-        // We try the modern layout first, then fall back to the legacy one.
-        int trailerSize;
-        boolean hasFooterSizeHint = false;
-        if (data.length >= 8 && getIntLE(data, data.length - 8) == Lastra.FOOTER_MAGIC) {
-            hasFooterSizeHint = true;
-            trailerSize = 8;
-        } else if (data.length >= 4 && getIntLE(data, data.length - 4) == Lastra.FOOTER_MAGIC) {
-            trailerSize = 4;
-        } else {
-            // No magic at either position. Default to 8 so existing offsets stay
-            // consistent; column reads will fail with a clearer CRC error if the
-            // file is genuinely corrupt.
-            trailerSize = 8;
-        }
+        int[] sOffsets = new int[0];
+        int[] eOffsets = new int[0];
+        int[] sCrcs = new int[0];
+        int[] eCrcs = new int[0];
+        int[] sDataPos = new int[0];
+        int[] sDataLen = new int[0];
+        int[] eDataPos = new int[0];
+        int[] eDataLen = new int[0];
 
-        if (hasFooter && hasRowGroups) {
-            // Two paths to locate the footer depending on whether the writer
-            // emitted a size hint:
-            //   * With hint:  footerPos = length - 8 - footerSize (cheap, exact)
-            //   * Without:    forward-scan data section group-by-group; the
-            //                 first byte that isn't a column-length prefix is
-            //                 the start of the footer. Used by lastra-java
-            //                 ≤ 0.8.0 / lastra-convert files in production.
-            int eventCols = eventColumns.size();
-            int footerPos;
-            int rgCount;
-
-            if (hasFooterSizeHint) {
-                int footerSize = getIntLE(data, data.length - 4);
-                footerPos = data.length - trailerSize - footerSize;
-                rgCount = getIntLE(data, footerPos);
+        if (hasFooter) {
+            // Trailer detection. Two layouts coexist in the wild:
+            //   * pre-size-hint (lastra-java tag 0.8.0 and lastra-convert ≤ 0.12.0):
+            //     last 4 bytes are FOOTER_MAGIC and that's it
+            //   * with size hint (current writer): last 8 bytes are
+            //     [FOOTER_MAGIC][footerSize LE], so HTTP-Range clients can grab
+            //     the footer in a second request.
+            // We try the modern layout first, then fall back to the legacy one.
+            int trailerSize;
+            boolean hasFooterSizeHint = false;
+            if (data.length >= 8 && getIntLE(data, data.length - 8) == Lastra.FOOTER_MAGIC) {
+                hasFooterSizeHint = true;
+                trailerSize = 8;
+            } else if (data.length >= 4 && getIntLE(data, data.length - 4) == Lastra.FOOTER_MAGIC) {
+                trailerSize = 4;
             } else {
-                int[] scanResult = scanRowGroupsForFooter(data, dataOffset, seriesColCount,
-                        eventCols, hasChecksums, trailerSize);
-                footerPos = scanResult[0];
-                rgCount = scanResult[1];
+                throw corrupt("the footer trailer is missing (the file is truncated or not finished)");
             }
-
-            // Parse footer: [rgCount][rg stats...][rg CRCs...][event offsets][event CRCs]
-            int fp = footerPos + 4; // skip rgCount we already read
-
-            for (int i = 0; i < rgCount; i++) {
-                int rgOffset = getIntLE(data, fp); fp += 4;
-                int rgRows = getIntLE(data, fp); fp += 4;
-                long rgTsMin = getLongLE(data, fp); fp += 8;
-                long rgTsMax = getLongLE(data, fp); fp += 8;
-                rowGroupStatsList.add(new RowGroupStats(rgRows, rgOffset, rgTsMin, rgTsMax));
+            int trailerStart = data.length - trailerSize;
+            if (trailerStart < dataOffset) {
+                throw corrupt("the footer trailer overlaps the column descriptors");
             }
+            int eventCols = eventColumns.size();
 
-            if (hasChecksums) {
-                for (int i = 0; i < rgCount; i++) {
-                    int[] crcs = new int[seriesColCount];
-                    for (int c = 0; c < seriesColCount; c++) {
-                        crcs[c] = getIntLE(data, fp); fp += 4;
+            if (hasRowGroups) {
+                // Two paths to locate the footer depending on whether the writer
+                // emitted a size hint:
+                //   * With hint:  footerPos = length - 8 - footerSize (cheap, exact)
+                //   * Without:    forward-scan data section group-by-group; the
+                //                 first byte that isn't a column-length prefix is
+                //                 the start of the footer. Used by lastra-java
+                //                 ≤ 0.8.0 / lastra-convert files in production.
+                int footerPos;
+                int rgCount;
+                boolean eventEntries = true;
+
+                if (hasFooterSizeHint) {
+                    long footerSize = getIntLE(data, data.length - 4) & 0xFFFFFFFFL;
+                    if (footerSize < 4 || footerSize > trailerStart - dataOffset) {
+                        throw corrupt("the footer size " + footerSize + " does not fit the file");
                     }
-                    rgColCrcs.add(crcs);
+                    footerPos = (int) (trailerStart - footerSize);
+                    rgCount = getIntLE(data, footerPos);
+                    if (rgCount < 1) {
+                        throw corrupt("the file has the row-groups flag but declares "
+                                + rgCount + " row groups");
+                    }
+                    long withEvents = footerSizeFor(rgCount, seriesColCount, eventCols, hasChecksums);
+                    long withoutEvents = footerSizeFor(rgCount, seriesColCount, 0, hasChecksums);
+                    if (footerSize == withEvents) {
+                        // the layout of FORMAT.md
+                    } else if (eventCols > 0 && footerSize == withoutEvents) {
+                        // Written by lastra-java 0.8.1 to 0.8.6, which left the event entries
+                        // out of the footer when a file had events and several row groups.
+                        eventEntries = false;
+                    } else {
+                        throw corrupt("the footer is " + footerSize + " bytes but " + rgCount
+                                + " row groups imply " + withEvents);
+                    }
+                } else {
+                    int[] scanResult = scanRowGroupsForFooter(data, dataOffset, seriesColCount,
+                            eventCols, hasChecksums, trailerSize);
+                    footerPos = scanResult[0];
+                    rgCount = scanResult[1];
                 }
-            }
 
-            this.eventOffsets = new int[eventCols];
-            this.eventCrcs = new int[eventCols];
-            for (int i = 0; i < eventCols; i++) { eventOffsets[i] = getIntLE(data, fp); fp += 4; }
-            if (hasChecksums) {
-                for (int i = 0; i < eventCols; i++) { eventCrcs[i] = getIntLE(data, fp); fp += 4; }
-            }
+                // Parse footer: [rgCount][rg stats...][rg CRCs...][event offsets][event CRCs]
+                int fp = footerPos + 4; // skip rgCount we already read
 
-            // Scan RG data forward using rgCount from footer
-            int scanPos = dataOffset;
-            for (int rg = 0; rg < rgCount; rg++) {
-                int[] colPos = new int[seriesColCount];
-                int[] colLen = new int[seriesColCount];
-                for (int c = 0; c < seriesColCount; c++) {
-                    int len = getIntLE(data, scanPos);
-                    colPos[c] = scanPos + 4;
-                    colLen[c] = len;
+                long rowSum = 0;
+                for (int i = 0; i < rgCount; i++) {
+                    int rgOffset = getIntLE(data, fp); fp += 4;
+                    int rgRows = getIntLE(data, fp); fp += 4;
+                    long rgTsMin = getLongLE(data, fp); fp += 8;
+                    long rgTsMax = getLongLE(data, fp); fp += 8;
+                    if (rgRows < 0) {
+                        throw corrupt("row group " + i + " declares " + rgRows + " rows");
+                    }
+                    rowSum += rgRows;
+                    rowGroupStatsList.add(new RowGroupStats(rgRows, rgOffset, rgTsMin, rgTsMax));
+                }
+                if (rowSum != seriesRowCount) {
+                    throw corrupt("the row groups hold " + rowSum + " rows but the header declares "
+                            + seriesRowCount);
+                }
+
+                if (hasChecksums) {
+                    for (int i = 0; i < rgCount; i++) {
+                        int[] crcs = new int[seriesColCount];
+                        for (int c = 0; c < seriesColCount; c++) {
+                            crcs[c] = getIntLE(data, fp); fp += 4;
+                        }
+                        rgColCrcs.add(crcs);
+                    }
+                }
+
+                eOffsets = new int[eventCols];
+                // No event checksums to verify when the writer left the entries out.
+                eCrcs = new int[hasChecksums && !eventEntries ? 0 : eventCols];
+                if (eventEntries) {
+                    for (int i = 0; i < eventCols; i++) { eOffsets[i] = getIntLE(data, fp); fp += 4; }
+                    if (hasChecksums) {
+                        for (int i = 0; i < eventCols; i++) { eCrcs[i] = getIntLE(data, fp); fp += 4; }
+                    }
+                }
+
+                // Scan RG data forward using rgCount from footer
+                int scanPos = dataOffset;
+                for (int rg = 0; rg < rgCount; rg++) {
+                    int[] colPos = new int[seriesColCount];
+                    int[] colLen = new int[seriesColCount];
+                    for (int c = 0; c < seriesColCount; c++) {
+                        int len = frameLength(data, scanPos, footerPos, "a column of row group " + rg);
+                        colPos[c] = scanPos + 4;
+                        colLen[c] = len;
+                        scanPos += 4 + len;
+                    }
+                    rgColPos.add(colPos);
+                    rgColLen.add(colLen);
+                }
+
+                // Events data
+                eDataPos = new int[eventCols];
+                eDataLen = new int[eventCols];
+                for (int i = 0; i < eventCols; i++) {
+                    int len = frameLength(data, scanPos, footerPos, "event column " + i);
+                    eDataPos[i] = scanPos + 4;
+                    eDataLen[i] = len;
                     scanPos += 4 + len;
                 }
-                rgColPos.add(colPos);
-                rgColLen.add(colLen);
-            }
-
-            // Events data
-            this.eventDataPos = new int[eventCols];
-            this.eventDataLen = new int[eventCols];
-            for (int i = 0; i < eventCols; i++) {
-                int len = getIntLE(data, scanPos);
-                eventDataPos[i] = scanPos + 4;
-                eventDataLen[i] = len;
-                scanPos += 4 + len;
-            }
-
-            this.seriesDataPos = new int[0];
-            this.seriesDataLen = new int[0];
-            this.seriesOffsets = new int[0];
-            this.seriesCrcs = new int[0];
-
-        } else if (hasFooter) {
-            // No row groups: original flat format
-            int totalCols = seriesColCount + eventColumns.size();
-            int footerInts = totalCols; // offsets
-            if (hasChecksums) footerInts += totalCols; // + CRCs
-
-            // Footer ends before the trailer (LAS! + footerSize = 8 bytes, or just LAS! = 4 bytes)
-            int footerStart = data.length - trailerSize - footerInts * 4;
-            ByteBuffer footer = ByteBuffer.wrap(data, footerStart, footerInts * 4)
-                    .order(ByteOrder.LITTLE_ENDIAN);
-
-            this.seriesOffsets = new int[seriesColCount];
-            for (int i = 0; i < seriesColCount; i++) {
-                seriesOffsets[i] = footer.getInt();
-            }
-            this.eventOffsets = new int[eventColumns.size()];
-            for (int i = 0; i < eventColumns.size(); i++) {
-                eventOffsets[i] = footer.getInt();
-            }
-
-            if (hasChecksums) {
-                this.seriesCrcs = new int[seriesColCount];
-                for (int i = 0; i < seriesColCount; i++) {
-                    seriesCrcs[i] = footer.getInt();
+                if (scanPos != footerPos) {
+                    throw corrupt("the column data ends at byte " + scanPos
+                            + " but the footer starts at byte " + footerPos);
                 }
-                this.eventCrcs = new int[eventColumns.size()];
-                for (int i = 0; i < eventColumns.size(); i++) {
-                    eventCrcs[i] = footer.getInt();
-                }
+
+            } else if (seriesRowCount == 0 && seriesColCount > 0 && eventCols == 0
+                    && dataOffset + trailerSize == data.length
+                    && (!hasFooterSizeHint || getIntLE(data, data.length - 4) == 0)) {
+                // A series with columns and no rows, as older writers left it: no column data and
+                // no footer entries at all. Read it as empty columns.
+                sDataPos = new int[seriesColCount];
+                sDataLen = new int[seriesColCount];
+                Arrays.fill(sDataPos, dataOffset);
+                sOffsets = new int[seriesColCount];
+
             } else {
-                this.seriesCrcs = new int[0];
-                this.eventCrcs = new int[0];
-            }
+                // No row groups: original flat format
+                int totalCols = seriesColCount + eventCols;
+                long footerLen = (long) totalCols * 4L * (hasChecksums ? 2 : 1);
+                if (hasFooterSizeHint) {
+                    long footerSize = getIntLE(data, data.length - 4) & 0xFFFFFFFFL;
+                    if (footerSize != footerLen) {
+                        throw corrupt("the footer is " + footerSize + " bytes but "
+                                + totalCols + " columns imply " + footerLen);
+                    }
+                }
+                // Footer ends before the trailer (LAS! + footerSize = 8 bytes, or just LAS! = 4 bytes)
+                long footerStartLong = trailerStart - footerLen;
+                if (footerStartLong < dataOffset) {
+                    throw corrupt("the footer of " + footerLen + " bytes does not fit the file");
+                }
+                int footerStart = (int) footerStartLong;
+                ByteBuffer footer = ByteBuffer.wrap(data, footerStart, (int) footerLen)
+                        .order(ByteOrder.LITTLE_ENDIAN);
 
-            // LAS! magic already verified via trailer detection above
+                sOffsets = new int[seriesColCount];
+                for (int i = 0; i < seriesColCount; i++) {
+                    sOffsets[i] = footer.getInt();
+                }
+                eOffsets = new int[eventCols];
+                for (int i = 0; i < eventCols; i++) {
+                    eOffsets[i] = footer.getInt();
+                }
 
-            // Precompute column data positions by scanning length prefixes
-            this.seriesDataPos = new int[seriesColCount];
-            this.seriesDataLen = new int[seriesColCount];
-            int pos = dataOffset;
-            for (int i = 0; i < seriesColCount; i++) {
-                int len = getIntLE(data, pos);
-                seriesDataPos[i] = pos + 4;
-                seriesDataLen[i] = len;
-                pos += 4 + len;
+                if (hasChecksums) {
+                    sCrcs = new int[seriesColCount];
+                    for (int i = 0; i < seriesColCount; i++) {
+                        sCrcs[i] = footer.getInt();
+                    }
+                    eCrcs = new int[eventCols];
+                    for (int i = 0; i < eventCols; i++) {
+                        eCrcs[i] = footer.getInt();
+                    }
+                }
+
+                // Precompute column data positions by scanning length prefixes
+                sDataPos = new int[seriesColCount];
+                sDataLen = new int[seriesColCount];
+                int pos = dataOffset;
+                for (int i = 0; i < seriesColCount; i++) {
+                    int len = frameLength(data, pos, footerStart, "series column " + i);
+                    sDataPos[i] = pos + 4;
+                    sDataLen[i] = len;
+                    pos += 4 + len;
+                }
+                eDataPos = new int[eventCols];
+                eDataLen = new int[eventCols];
+                for (int i = 0; i < eventCols; i++) {
+                    int len = frameLength(data, pos, footerStart, "event column " + i);
+                    eDataPos[i] = pos + 4;
+                    eDataLen[i] = len;
+                    pos += 4 + len;
+                }
+                if (pos != footerStart) {
+                    throw corrupt("the column data ends at byte " + pos
+                            + " but the footer starts at byte " + footerStart);
+                }
             }
-            this.eventDataPos = new int[eventColumns.size()];
-            this.eventDataLen = new int[eventColumns.size()];
-            for (int i = 0; i < eventColumns.size(); i++) {
-                int len = getIntLE(data, pos);
-                eventDataPos[i] = pos + 4;
-                eventDataLen[i] = len;
-                pos += 4 + len;
-            }
-        } else {
-            this.seriesOffsets = new int[0];
-            this.eventOffsets = new int[0];
-            this.seriesCrcs = new int[0];
-            this.eventCrcs = new int[0];
-            this.seriesDataPos = new int[0];
-            this.seriesDataLen = new int[0];
-            this.eventDataPos = new int[0];
-            this.eventDataLen = new int[0];
         }
+
+        this.seriesOffsets = sOffsets;
+        this.eventOffsets = eOffsets;
+        this.seriesCrcs = sCrcs;
+        this.eventCrcs = eCrcs;
+        this.seriesDataPos = sDataPos;
+        this.seriesDataLen = sDataLen;
+        this.eventDataPos = eDataPos;
+        this.eventDataLen = eDataLen;
     }
 
     private static final int READ_BUFFER_SIZE = 32 * 1024; // 32 KB
@@ -273,40 +361,102 @@ public class LastraReader {
      * the data is already in memory to avoid copying.
      */
     public static LastraReader from(InputStream in) throws IOException {
+        return from(in, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Same as {@link #from(InputStream)}, refusing a file that declares more than {@code maxRows}
+     * rows in its series or its events. Use it for files that come from outside: the header alone
+     * decides how much memory a read allocates.
+     */
+    public static LastraReader from(InputStream in, int maxRows) throws IOException {
         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
         byte[] readBuf = new byte[READ_BUFFER_SIZE];
         int n;
         while ((n = in.read(readBuf)) != -1) {
             baos.write(readBuf, 0, n);
         }
-        return new LastraReader(baos.toByteArray());
+        return open(baos.toByteArray(), maxRows);
     }
 
     /**
      * Read a Lastra file from a byte array (zero-copy).
      */
     public static LastraReader from(byte[] data) {
-        return new LastraReader(data);
+        return open(data, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Same as {@link #from(byte[])}, refusing a file that declares more than {@code maxRows}
+     * rows in its series or its events.
+     */
+    public static LastraReader from(byte[] data, int maxRows) {
+        return open(data, maxRows);
     }
 
     /**
      * Read a Lastra file from a ByteBuffer (zero-copy if backed by array).
      */
     public static LastraReader from(java.nio.ByteBuffer buffer) {
+        return from(buffer, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Same as {@link #from(java.nio.ByteBuffer)}, refusing a file that declares more than
+     * {@code maxRows} rows in its series or its events.
+     */
+    public static LastraReader from(java.nio.ByteBuffer buffer, int maxRows) {
         if (buffer.hasArray() && buffer.arrayOffset() == 0 && buffer.remaining() == buffer.array().length) {
-            return new LastraReader(buffer.array());
+            return open(buffer.array(), maxRows);
         }
         byte[] data = new byte[buffer.remaining()];
         buffer.get(data);
-        return new LastraReader(data);
+        return open(data, maxRows);
     }
+
+    /**
+     * Parses a file. Whatever goes wrong on a malformed file surfaces as an
+     * {@link IllegalArgumentException} that says what is wrong, never as an index or buffer error.
+     */
+    private static LastraReader open(byte[] data, int maxRows) {
+        try {
+            return new LastraReader(data, maxRows);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("Corrupt Lastra file: " + e, e);
+        }
+    }
+
+    private static IllegalArgumentException corrupt(String what) {
+        return new IllegalArgumentException("Corrupt Lastra file: " + what);
+    }
+
+    /**
+     * Length of the column framed at {@code pos} (a 4-byte length prefix and that many bytes),
+     * checked to end at or before {@code limit}.
+     */
+    private static int frameLength(byte[] data, int pos, int limit, String what) {
+        if ((long) pos + 4 > limit) {
+            throw corrupt(what + " starts at byte " + pos + ", past the end of the data");
+        }
+        int len = getIntLE(data, pos);
+        if (len < 0 || (long) pos + 4 + len > limit) {
+            throw corrupt(what + " declares " + (len & 0xFFFFFFFFL) + " bytes at byte " + pos
+                    + ", more than the data that is left");
+        }
+        return len;
+    }
+
+    /** The bit set in the header {@code flags} of this file. */
+    public int flags() { return flags; }
 
     /**
      * Returns the footer size in bytes (from the footer size hint).
      * Useful for HTTP Range request planning: fetch last 8 bytes to get LAS! + footerSize,
      * then fetch footerSize bytes to parse row group stats before fetching data.
      *
-     * @param data the last 8 bytes of the file
+     * @param trailer the last 8 bytes of the file
      * @return footer size, or -1 if not a valid Lastra trailer
      */
     public static int readFooterSize(byte[] trailer) {
@@ -352,25 +502,40 @@ public class LastraReader {
 
     /** Read a LONG column from a specific row group. */
     public long[] readRowGroupLong(int rgIndex, String name) {
+        if (rowGroupStatsList.isEmpty()) {
+            checkFlatRowGroupIndex(rgIndex);
+            return readSeriesLong(name);
+        }
+        checkRowGroupIndex(rgIndex);
         int colIdx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
         return decodeLongColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(),
-                seriesColumns.get(colIdx).codec());
+                seriesColumns.get(colIdx).codec(), name);
     }
 
     /** Read a DOUBLE column from a specific row group. */
     public double[] readRowGroupDouble(int rgIndex, String name) {
+        if (rowGroupStatsList.isEmpty()) {
+            checkFlatRowGroupIndex(rgIndex);
+            return readSeriesDouble(name);
+        }
+        checkRowGroupIndex(rgIndex);
         int colIdx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
         return decodeDoubleColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(),
-                seriesColumns.get(colIdx).codec());
+                seriesColumns.get(colIdx).codec(), name);
     }
 
     /** Read a BINARY column from a specific row group. */
     public byte[][] readRowGroupBinary(int rgIndex, String name) {
+        if (rowGroupStatsList.isEmpty()) {
+            checkFlatRowGroupIndex(rgIndex);
+            return readSeriesBinary(name);
+        }
+        checkRowGroupIndex(rgIndex);
         int colIdx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
-        return decodeBinaryColumn(colData, rowGroupStatsList.get(rgIndex).rowCount());
+        return decodeBinaryColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(), name);
     }
 
     // --- Streaming row-group iterator (memory-bounded converter path) ---
@@ -409,7 +574,7 @@ public class LastraReader {
         String name = seriesColumns.get(colIdx).name();
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
         return decodeLongColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(),
-                seriesColumns.get(colIdx).codec());
+                seriesColumns.get(colIdx).codec(), name);
     }
 
     /** Decode one column from one row group into a fresh double[]. Package-private for {@link RowGroup}. */
@@ -421,7 +586,7 @@ public class LastraReader {
         String name = seriesColumns.get(colIdx).name();
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
         return decodeDoubleColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(),
-                seriesColumns.get(colIdx).codec());
+                seriesColumns.get(colIdx).codec(), name);
     }
 
     /** Decode one column from one row group into a fresh byte[][]. Package-private for {@link RowGroup}. */
@@ -432,7 +597,7 @@ public class LastraReader {
         }
         String name = seriesColumns.get(colIdx).name();
         byte[] colData = extractRgColumn(rgIndex, colIdx, name);
-        return decodeBinaryColumn(colData, rowGroupStatsList.get(rgIndex).rowCount());
+        return decodeBinaryColumn(colData, rowGroupStatsList.get(rgIndex).rowCount(), name);
     }
 
     /** Iterator for files with explicit row groups — releases each RG's decoded data on advance. */
@@ -513,7 +678,7 @@ public class LastraReader {
         }
         int idx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractAndVerify(seriesDataPos[idx], seriesDataLen[idx], seriesCrcs, idx, name);
-        return decodeLongColumn(colData, seriesRowCount, seriesColumns.get(idx).codec());
+        return decodeLongColumn(colData, seriesRowCount, seriesColumns.get(idx).codec(), name);
     }
 
     public double[] readSeriesDouble(String name) {
@@ -529,7 +694,7 @@ public class LastraReader {
         }
         int idx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractAndVerify(seriesDataPos[idx], seriesDataLen[idx], seriesCrcs, idx, name);
-        return decodeDoubleColumn(colData, seriesRowCount, seriesColumns.get(idx).codec());
+        return decodeDoubleColumn(colData, seriesRowCount, seriesColumns.get(idx).codec(), name);
     }
 
     public byte[][] readSeriesBinary(String name) {
@@ -545,7 +710,7 @@ public class LastraReader {
         }
         int idx = findColumnIndex(seriesColumns, name);
         byte[] colData = extractAndVerify(seriesDataPos[idx], seriesDataLen[idx], seriesCrcs, idx, name);
-        return decodeBinaryColumn(colData, seriesRowCount);
+        return decodeBinaryColumn(colData, seriesRowCount, name);
     }
 
     // --- Event column readers ---
@@ -553,43 +718,95 @@ public class LastraReader {
     public long[] readEventLong(String name) {
         int idx = findColumnIndex(eventColumns, name);
         byte[] colData = extractAndVerify(eventDataPos[idx], eventDataLen[idx], eventCrcs, idx, name);
-        return decodeLongColumn(colData, eventsRowCount, eventColumns.get(idx).codec());
+        return decodeLongColumn(colData, eventsRowCount, eventColumns.get(idx).codec(), name);
     }
 
     public double[] readEventDouble(String name) {
         int idx = findColumnIndex(eventColumns, name);
         byte[] colData = extractAndVerify(eventDataPos[idx], eventDataLen[idx], eventCrcs, idx, name);
-        return decodeDoubleColumn(colData, eventsRowCount, eventColumns.get(idx).codec());
+        return decodeDoubleColumn(colData, eventsRowCount, eventColumns.get(idx).codec(), name);
     }
 
     public byte[][] readEventBinary(String name) {
         int idx = findColumnIndex(eventColumns, name);
         byte[] colData = extractAndVerify(eventDataPos[idx], eventDataLen[idx], eventCrcs, idx, name);
-        return decodeBinaryColumn(colData, eventsRowCount);
+        return decodeBinaryColumn(colData, eventsRowCount, name);
     }
 
     // --- Decoders ---
 
-    private long[] decodeLongColumn(byte[] data, int count, Lastra.Codec codec) {
-        switch (codec) {
-            case DELTA_VARINT: return DeltaVarintCodec.decode(data, count);
-            case RAW: return RawCodec.decodeLongs(data, count);
-            default: throw new IllegalArgumentException("Unsupported codec for LONG: " + codec);
+    private long[] decodeLongColumn(byte[] data, int count, Lastra.Codec codec, String column) {
+        if (count == 0) return new long[0];
+        long[] values;
+        try {
+            switch (codec) {
+                case DELTA_VARINT: values = DeltaVarintCodec.decode(data, count); break;
+                case RAW: values = RawCodec.decodeLongs(data, count); break;
+                default: throw new IllegalArgumentException("Unsupported codec for LONG: " + codec);
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw corrupt("column '" + column + "' cannot be decoded (" + e + ")");
+        }
+        checkDecoded(column, values.length, count);
+        return values;
+    }
+
+    private double[] decodeDoubleColumn(byte[] data, int count, Lastra.Codec codec, String column) {
+        if (count == 0) return new double[0];
+        double[] values;
+        try {
+            switch (codec) {
+                case ALP: values = new AlpDecompressor().decompress(data); break;
+                case GORILLA: values = GorillaCodec.decode(data, count); break;
+                case PONGO: values = PongoCodec.decode(data, count); break;
+                case RAW: values = RawCodec.decodeDoubles(data, count); break;
+                default: throw new IllegalArgumentException("Unsupported codec for DOUBLE: " + codec);
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw corrupt("column '" + column + "' cannot be decoded (" + e + ")");
+        }
+        checkDecoded(column, values.length, count);
+        return values;
+    }
+
+    private byte[][] decodeBinaryColumn(byte[] data, int count, String column) {
+        if (count == 0) return new byte[0][];
+        byte[][] values;
+        try {
+            values = VarlenCodec.decode(data, count);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw corrupt("column '" + column + "' cannot be decoded (" + e + ")");
+        }
+        checkDecoded(column, values.length, count);
+        return values;
+    }
+
+    private static void checkDecoded(String column, int actual, int expected) {
+        if (actual != expected) {
+            throw corrupt("column '" + column + "' decodes to " + actual
+                    + " values but " + expected + " were declared");
         }
     }
 
-    private double[] decodeDoubleColumn(byte[] data, int count, Lastra.Codec codec) {
-        switch (codec) {
-            case ALP: return new AlpDecompressor().decompress(data);
-            case GORILLA: return GorillaCodec.decode(data, count);
-            case PONGO: return PongoCodec.decode(data, count);
-            case RAW: return RawCodec.decodeDoubles(data, count);
-            default: throw new IllegalArgumentException("Unsupported codec for DOUBLE: " + codec);
+    private void checkRowGroupIndex(int rgIndex) {
+        if (rgIndex < 0 || rgIndex >= rowGroupStatsList.size()) {
+            throw new IllegalArgumentException("Row group " + rgIndex + " does not exist; the file has "
+                    + rowGroupStatsList.size());
         }
     }
 
-    private byte[][] decodeBinaryColumn(byte[] data, int count) {
-        return VarlenCodec.decode(data, count);
+    /** A file without row groups is read as one group, number 0. */
+    private static void checkFlatRowGroupIndex(int rgIndex) {
+        if (rgIndex != 0) {
+            throw new IllegalArgumentException("Row group " + rgIndex
+                    + " does not exist; the file has 1 (it is stored without row groups)");
+        }
     }
 
     // --- Helpers ---
@@ -613,22 +830,38 @@ public class LastraReader {
     private List<ColumnDescriptor> readColumnDescriptors(int count) {
         List<ColumnDescriptor> cols = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
+            if (buf.remaining() < 4) {
+                throw corrupt("column descriptor " + i + " is cut short");
+            }
             int codecId = buf.get() & 0xFF;
             int typeId = buf.get() & 0xFF;
             int colFlags = buf.get() & 0xFF;
             int nameLen = buf.get() & 0xFF;
+            if (buf.remaining() < nameLen) {
+                throw corrupt("the name of column descriptor " + i + " is cut short");
+            }
             byte[] nameBytes = new byte[nameLen];
             buf.get(nameBytes);
             String name = new String(nameBytes, StandardCharsets.UTF_8);
             Map<String, String> metadata = Collections.emptyMap();
             if ((colFlags & 0x02) != 0) {
+                if (buf.remaining() < 2) {
+                    throw corrupt("the metadata length of column '" + name + "' is cut short");
+                }
                 int metaLen = buf.getShort() & 0xFFFF;
+                if (buf.remaining() < metaLen) {
+                    throw corrupt("the metadata of column '" + name + "' is cut short");
+                }
                 byte[] metaBytes = new byte[metaLen];
                 buf.get(metaBytes);
-                metadata = parseJsonMap(new String(metaBytes, StandardCharsets.UTF_8));
+                metadata = MetadataCodec.decode(new String(metaBytes, StandardCharsets.UTF_8));
             }
-            cols.add(new ColumnDescriptor(name, Lastra.DataType.fromId(typeId),
-                    Lastra.Codec.fromId(codecId), metadata));
+            Lastra.DataType type = Lastra.DataType.fromId(typeId);
+            Lastra.Codec codec = Lastra.Codec.fromId(codecId);
+            if (!Lastra.isValidCodec(type, codec)) {
+                throw corrupt("column '" + name + "' is " + type + " but its codec is " + codec);
+            }
+            cols.add(new ColumnDescriptor(name, type, codec, metadata));
         }
         return cols;
     }
@@ -686,7 +919,7 @@ public class LastraReader {
             }
             if (eventsValid && rgCount > 0) {
                 int remaining = trailerEnd - eventEnd;
-                int expectedFooter = footerSizeFor(rgCount, seriesColCount,
+                long expectedFooter = footerSizeFor(rgCount, seriesColCount,
                         eventColCount, hasChecksums);
                 if (remaining == expectedFooter) {
                     return new int[]{eventEnd, rgCount};
@@ -721,12 +954,12 @@ public class LastraReader {
     }
 
     /** Total bytes occupied by the row-groups footer for the given parameters. */
-    private static int footerSizeFor(int rgCount, int seriesColCount,
-                                      int eventColCount, boolean hasChecksums) {
-        int rgStats = rgCount * 24;
-        int rgCrcs = hasChecksums ? rgCount * seriesColCount * 4 : 0;
-        int eventOffsetsBytes = eventColCount * 4;
-        int eventCrcsBytes = hasChecksums ? eventColCount * 4 : 0;
+    private static long footerSizeFor(long rgCount, long seriesColCount,
+                                       long eventColCount, boolean hasChecksums) {
+        long rgStats = rgCount * 24;
+        long rgCrcs = hasChecksums ? rgCount * seriesColCount * 4 : 0;
+        long eventOffsetsBytes = eventColCount * 4;
+        long eventCrcsBytes = hasChecksums ? eventColCount * 4 : 0;
         return 4 + rgStats + rgCrcs + eventOffsetsBytes + eventCrcsBytes;
     }
 
@@ -740,22 +973,5 @@ public class LastraReader {
     private static long getLongLE(byte[] data, int pos) {
         return (getIntLE(data, pos) & 0xFFFFFFFFL)
                 | ((long) getIntLE(data, pos + 4) << 32);
-    }
-
-    private static Map<String, String> parseJsonMap(String json) {
-        // Minimal JSON object parser for {"key":"value",...}
-        Map<String, String> map = new LinkedHashMap<>();
-        json = json.trim();
-        if (json.startsWith("{")) json = json.substring(1);
-        if (json.endsWith("}")) json = json.substring(0, json.length() - 1);
-        if (json.isEmpty()) return map;
-        String[] pairs = json.split(",");
-        for (String pair : pairs) {
-            String[] kv = pair.split(":", 2);
-            String key = kv[0].trim().replace("\"", "");
-            String value = kv[1].trim().replace("\"", "");
-            map.put(key, value);
-        }
-        return map;
     }
 }

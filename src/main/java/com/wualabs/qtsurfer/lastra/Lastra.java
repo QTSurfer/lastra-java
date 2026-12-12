@@ -77,4 +77,36 @@ public final class Lastra {
     public static final int FLAG_HAS_CHECKSUMS = 1 << 2;
     /** Multiple row groups with per-group statistics for range queries. */
     public static final int FLAG_HAS_ROW_GROUPS = 1 << 3;
+
+    /** Longest column name, in UTF-8 bytes (the descriptor stores it in one byte). */
+    public static final int MAX_NAME_BYTES = 255;
+
+    /** Longest encoded metadata object of one column, in bytes (stored as a uint16). */
+    public static final int MAX_METADATA_BYTES = 65_535;
+
+    /** Most event columns a file can declare (the header stores the count as a uint16). */
+    public static final int MAX_EVENT_COLUMNS = 65_535;
+
+    /**
+     * Whether {@code codec} may encode a column of {@code type}: LONG takes RAW or DELTA_VARINT,
+     * DOUBLE takes RAW, ALP, GORILLA or PONGO, BINARY takes VARLEN, VARLEN_ZSTD or VARLEN_GZIP.
+     */
+    public static boolean isValidCodec(DataType type, Codec codec) {
+        if (type == null || codec == null) return false;
+        switch (type) {
+            case LONG:
+                return codec == Codec.RAW || codec == Codec.DELTA_VARINT;
+            case DOUBLE:
+                return codec == Codec.RAW
+                        || codec == Codec.ALP
+                        || codec == Codec.GORILLA
+                        || codec == Codec.PONGO;
+            case BINARY:
+                return codec == Codec.VARLEN
+                        || codec == Codec.VARLEN_ZSTD
+                        || codec == Codec.VARLEN_GZIP;
+            default:
+                return false;
+        }
+    }
 }
