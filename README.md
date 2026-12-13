@@ -30,8 +30,7 @@ Combines [ALP](https://github.com/QTSurfer/alp-java), Gorilla, and Pongo compres
 
 ## File Format
 
-The byte-level specification is [FORMAT.md](https://github.com/QTSurfer/lastra-py/blob/main/FORMAT.md)
-(kept next to the Python implementation); this is the outline.
+The byte-level specification is [FORMAT.md](FORMAT.md); this is the outline.
 
 ```
 HEADER (22 bytes, LE):

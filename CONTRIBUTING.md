@@ -6,6 +6,11 @@
 mvn test
 ```
 
+## The format specification
+
+[FORMAT.md](FORMAT.md) is the specification the three implementations follow. A change to the format
+goes into it in the same pull request, together with the corpus below.
+
 ## The shared test corpus
 
 `src/test/resources/corpus` holds a catalogue of small `.lastra` files and a `manifest.json` that
