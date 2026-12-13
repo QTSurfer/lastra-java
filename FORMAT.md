@@ -452,6 +452,3 @@ in each repository for how to regenerate the corpus.
 | Java | [QTSurfer/lastra-java](https://github.com/QTSurfer/lastra-java) | Reader + writer (canonical reference) |
 | TypeScript | [QTSurfer/lastra-ts](https://github.com/QTSurfer/lastra-ts) | Reader feature-complete (no writer) |
 | Python | [QTSurfer/lastra-py](https://github.com/QTSurfer/lastra-py) | Reader + writer feature-complete |
-
-Versions that implement this revision: `lastra-java` 0.8.7, `lastra-py`
-0.8.5, `lastra-ts` 0.9.3.
